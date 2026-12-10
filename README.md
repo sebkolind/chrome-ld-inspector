@@ -24,3 +24,11 @@ A Chrome extension that captures and displays LaunchDarkly feature flags from co
 - **Project key** - Set your LaunchDarkly project key in the popup for dashboard links
 
 Find your project key at: https://app.launchdarkly.com/settings/projects
+
+## Permissions
+
+The extension has no access to any website until you allow it.
+
+- Clicking **Allow** in the popup asks Chrome for access to that one site. The capture scripts only run on sites you've allowed.
+- Removing a domain in settings also revokes the extension's access to that site.
+- After updating from a version without site permissions, open the popup on each domain you track and click **Allow** once to grant access.

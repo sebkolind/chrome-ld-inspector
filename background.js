@@ -1,226 +1,245 @@
-// Background service worker to intercept LaunchDarkly network requests
-
-// Import configuration utilities
-importScripts('config.js');
+// Background service worker: registers the capture scripts on allowed domains
+// and stores the flags they report.
 
 const DEBUG_KEY = 'ldext_debug';
+const SCRIPT_IDS = ['ld-main', 'ld-relay'];
+const MAX_FLAGS = 2000;
+const HOSTNAME_RE = /^[a-z0-9.-]+$/i;
 
-// Check if debug mode is enabled
+let debugEnabled = null;
+let trackedDomainsCache = null;
+
 async function isDebugEnabled() {
-  const result = await chrome.storage.local.get([DEBUG_KEY]);
-  return result[DEBUG_KEY] === true;
+  if (debugEnabled === null) {
+    const result = await chrome.storage.local.get(DEBUG_KEY);
+    debugEnabled = result[DEBUG_KEY] === true;
+  }
+  return debugEnabled;
 }
 
-// Store LD project info (will be populated from config or auto-detected)
-let ldProjectKey = null;
-let ldEnvironmentKey = null;
+async function log(level, ...args) {
+  if (await isDebugEnabled()) console[level]('[LD Extension]', ...args);
+}
 
-// Listen for messages from content scripts
-chrome.runtime.onMessage.addListener(async (message) => {
-  if (message.type === 'LD_FLAGS_CAPTURED') {
-    // Load configuration
-    const config = await getConfig();
+// Runs async tasks one at a time so storage read-modify-writes don't overlap.
+function createQueue() {
+  let tail = Promise.resolve();
+  return (task) => {
+    const run = tail.then(task);
+    tail = run.catch(() => {});
+    return run;
+  };
+}
 
-    // Try to extract project/env from URL if not explicitly configured
-    const url = message.url || '';
-    const sdkUrlPattern = config.launchDarkly.sdkUrlPattern || '/sdk/evalx/';
+const enqueueFlags = createQueue();
+const enqueueDomains = createQueue();
+const enqueueSync = createQueue();
 
-    // Build regex pattern from configured SDK URL pattern
-    // Example: /sdk/evalx/ -> /\/sdk\/evalx\/([^\/]+)\/([^\/]+)/
-    const escapedPattern = sdkUrlPattern.replace(/\//g, '\\/');
-    const regex = new RegExp(`${escapedPattern}([^\\/]+)\\/([^\\/]+)`);
-    const match = url.match(regex);
+function originPattern(hostname) {
+  return `*://${hostname}/*`;
+}
 
-    if (match && match.length >= 3) {
-      // Auto-detected values
-      const detectedProjectKey = match[1];
-      const detectedEnvironmentKey = match[2];
+function hostnameFromOrigin(origin) {
+  const match = /^\*:\/\/([^/]+)\/\*$/.exec(origin);
+  return match && HOSTNAME_RE.test(match[1]) ? match[1].toLowerCase() : null;
+}
 
-      // Use explicitly configured values if available, otherwise use auto-detected
-      ldProjectKey = config.launchDarkly.projectKey || detectedProjectKey;
-      ldEnvironmentKey = config.launchDarkly.environmentKey || detectedEnvironmentKey;
+async function getTrackedDomains() {
+  if (!trackedDomainsCache) {
+    const { config } = await chrome.storage.sync.get('config');
+    const domains = Array.isArray(config?.trackedDomains) ? config.trackedDomains : [];
+    trackedDomainsCache = domains.filter((d) => typeof d === 'string' && HOSTNAME_RE.test(d));
+  }
+  return trackedDomainsCache;
+}
 
-      chrome.storage.local.set({ ldProjectKey, ldEnvironmentKey }).catch(async (error) => {
-        const debugMode = await isDebugEnabled();
-        if (debugMode) console.error('[LD Extension] Storage error:', error);
-      });
-    } else if (config.launchDarkly.projectKey) {
-      // Use explicitly configured project key if URL extraction failed
-      ldProjectKey = config.launchDarkly.projectKey;
-      ldEnvironmentKey = config.launchDarkly.environmentKey;
+function updateTrackedDomains(update) {
+  return enqueueDomains(async () => {
+    const { config } = await chrome.storage.sync.get('config');
+    const current = Array.isArray(config?.trackedDomains) ? config.trackedDomains : [];
+    const next = update(current);
+    if (next.length === current.length && next.every((d, i) => d === current[i])) return;
+    await chrome.storage.sync.set({ config: { ...config, trackedDomains: next, version: 2 } });
+    trackedDomainsCache = null;
+  });
+}
+
+// Register the MAIN-world hook and the ISOLATED-world relay only on domains
+// that are both tracked and granted host permission.
+function syncContentScripts() {
+  return enqueueSync(async () => {
+    const domains = await getTrackedDomains();
+    const granted = [];
+    for (const domain of domains) {
+      if (await chrome.permissions.contains({ origins: [originPattern(domain)] })) {
+        granted.push(domain);
+      }
     }
 
-    processLaunchDarklyData(message.data, message.timestamp);
+    const registered = await chrome.scripting.getRegisteredContentScripts({ ids: SCRIPT_IDS });
+    if (registered.length > 0) {
+      await chrome.scripting.unregisterContentScripts({ ids: registered.map((s) => s.id) });
+    }
+
+    if (granted.length === 0) {
+      await log('log', 'No permitted domains, capture scripts unregistered');
+      return;
+    }
+
+    const matches = granted.map(originPattern);
+    await chrome.scripting.registerContentScripts([
+      { id: 'ld-main', js: ['injected.js'], matches, runAt: 'document_start', world: 'MAIN' },
+      { id: 'ld-relay', js: ['content.js'], matches, runAt: 'document_start' }
+    ]);
+    await log('log', 'Capture scripts registered for', granted);
+  }).catch((error) => log('error', 'Failed to sync content scripts:', error));
+}
+
+function isExtensionPage(sender) {
+  return sender.id === chrome.runtime.id && !sender.tab && !!sender.url?.startsWith(chrome.runtime.getURL(''));
+}
+
+async function isTrackedSender(sender) {
+  if (sender.id !== chrome.runtime.id || !sender.tab || sender.frameId !== 0 || !sender.url) return false;
+  try {
+    const { hostname } = new URL(sender.url);
+    return (await getTrackedDomains()).includes(hostname);
+  } catch {
+    return false;
   }
+}
+
+function extractFlags(data) {
+  let flagsData = data;
+  if (!Array.isArray(data) && data.flags && typeof data.flags === 'object') {
+    flagsData = data.flags;
+  }
+
+  const flags = [];
+  if (Array.isArray(flagsData)) {
+    for (const flag of flagsData) {
+      if (flag && typeof flag.key === 'string') {
+        flags.push({ key: flag.key, value: flag.value !== undefined ? flag.value : flag });
+      }
+    }
+  } else {
+    for (const [key, flagData] of Object.entries(flagsData)) {
+      const flag = { key };
+      if (flagData && typeof flagData === 'object') {
+        if ('value' in flagData) {
+          flag.value = flagData.value;
+          flag.version = flagData.version;
+          flag.variation = flagData.variation;
+          flag.trackEvents = flagData.trackEvents;
+        } else {
+          flag.value = flagData.current ?? flagData.default ?? flagData;
+        }
+      } else {
+        flag.value = flagData;
+      }
+      flags.push(flag);
+    }
+  }
+
+  return flags.slice(0, MAX_FLAGS);
+}
+
+function processLaunchDarklyData(data) {
+  return enqueueFlags(async () => {
+    const timestamp = Date.now();
+    const flags = extractFlags(data);
+    if (flags.length === 0) {
+      await log('warn', 'No flags extracted from data structure');
+      return;
+    }
+
+    const existing = await chrome.storage.local.get(['ldFlags', 'flagTimestamps']);
+    const previousValues = new Map((existing.ldFlags || []).map((f) => [f.key, JSON.stringify(f.value)]));
+    const previousTimestamps = existing.flagTimestamps || {};
+    const flagTimestamps = {};
+
+    for (const flag of flags) {
+      const unchanged = previousValues.get(flag.key) === JSON.stringify(flag.value);
+      flagTimestamps[flag.key] = unchanged && previousTimestamps[flag.key] ? previousTimestamps[flag.key] : timestamp;
+      flag.lastChanged = flagTimestamps[flag.key];
+    }
+
+    try {
+      await chrome.storage.local.set({ ldFlags: flags, lastUpdated: timestamp, flagTimestamps });
+      await log('log', `Stored ${flags.length} LaunchDarkly flags`);
+    } catch (error) {
+      await log('error', 'Storage error:', error);
+      if (error.message?.includes('QUOTA_EXCEEDED')) {
+        await chrome.storage.local.set({ ldFlags: flags.slice(0, 100), lastUpdated: timestamp, flagTimestamps });
+      }
+    }
+  }).catch((error) => log('error', 'Error processing LaunchDarkly data:', error));
+}
+
+// Listeners are registered synchronously at top level so they survive
+// service worker restarts.
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message !== 'object') return false;
+
+  if (message.type === 'LD_FLAGS_CAPTURED') {
+    if (!message.data || typeof message.data !== 'object') return false;
+    isTrackedSender(sender).then((trusted) => {
+      if (trusted) processLaunchDarklyData(message.data);
+      else log('warn', 'Ignored flags from untrusted sender:', sender.url);
+    });
+    return false;
+  }
+
+  if ((message.type === 'TRACK_DOMAIN' || message.type === 'UNTRACK_DOMAIN') && isExtensionPage(sender)) {
+    const hostname = typeof message.hostname === 'string' ? message.hostname.toLowerCase() : '';
+    if (!HOSTNAME_RE.test(hostname)) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    const update = message.type === 'TRACK_DOMAIN'
+      ? (domains) => (domains.includes(hostname) ? domains : [...domains, hostname])
+      : (domains) => domains.filter((d) => d !== hostname);
+    updateTrackedDomains(update)
+      .then(syncContentScripts)
+      .then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
+    return true;
+  }
+
+  return false;
 });
 
-// Process LaunchDarkly flag data
-async function processLaunchDarklyData(data, timestamp) {
-  const debugMode = await isDebugEnabled();
-
-  try {
-    if (debugMode) console.log('[LD Extension] Processing data:', data);
-    const flags = [];
-
-    // LaunchDarkly evalx responses can have various structures:
-    // 1. Direct flags object: { "flagKey": { value: ..., version: ... }, ... }
-    // 2. Nested under a property: { flags: { ... } }
-    // 3. Array of flag objects: [{ key: ..., value: ... }, ...]
-
-    let flagsData = data;
-
-    // Check if flags are nested
-    if (data.flags && typeof data.flags === 'object') {
-      flagsData = data.flags;
-      if (debugMode) console.log('[LD Extension] Found nested flags object');
-    }
-
-    // Get existing flags to track changes
-    const existing = await chrome.storage.local.get(['ldFlags', 'flagTimestamps']);
-    const existingFlags = existing.ldFlags || [];
-    const flagTimestamps = existing.flagTimestamps || {};
-
-    if (typeof flagsData === 'object' && flagsData !== null) {
-      // Handle object with flag keys
-      for (const [key, flagData] of Object.entries(flagsData)) {
-        let flagObj = {
-          key: key
-        };
-
-        if (flagData && typeof flagData === 'object') {
-          // Full flag object with metadata
-          if ('value' in flagData) {
-            flagObj.value = flagData.value;
-            flagObj.version = flagData.version;
-            flagObj.variation = flagData.variation;
-            flagObj.trackEvents = flagData.trackEvents;
-          } else {
-            // Try to extract value from other common structures
-            flagObj.value = flagData.current || flagData.default || flagData;
-          }
-        } else {
-          // Simple key-value pair: { "flagKey": value }
-          flagObj.value = flagData;
-        }
-
-        // Check if value changed
-        const existingFlag = existingFlags.find(f => f.key === key);
-        if (!existingFlag || JSON.stringify(existingFlag.value) !== JSON.stringify(flagObj.value)) {
-          // Value changed or new flag
-          flagTimestamps[key] = timestamp;
-        }
-
-        flagObj.lastChanged = flagTimestamps[key] || timestamp;
-        flags.push(flagObj);
-      }
-    } else if (Array.isArray(flagsData)) {
-      // Handle array of flag objects
-      flagsData.forEach(flag => {
-        if (flag.key) {
-          const flagObj = {
-            key: flag.key,
-            value: flag.value !== undefined ? flag.value : flag
-          };
-
-          // Check if value changed
-          const existingFlag = existingFlags.find(f => f.key === flag.key);
-          if (!existingFlag || JSON.stringify(existingFlag.value) !== JSON.stringify(flagObj.value)) {
-            flagTimestamps[flag.key] = timestamp;
-          }
-
-          flagObj.lastChanged = flagTimestamps[flag.key] || timestamp;
-          flags.push(flagObj);
-        }
-      });
-    }
-
-    if (debugMode) console.log('[LD Extension] Extracted flags:', flags);
-
-    if (flags.length > 0) {
-      try {
-        // Store flags in chrome.storage
-        await chrome.storage.local.set({
-          ldFlags: flags,
-          lastUpdated: timestamp,
-          flagTimestamps: flagTimestamps
-        });
-
-        if (debugMode) console.log(`[LD Extension] Stored ${flags.length} LaunchDarkly flags`);
-
-        // Notify popup if it's open
-        chrome.runtime.sendMessage({ type: 'FLAGS_UPDATED' }).catch(() => {
-          // Popup might not be open, ignore error
-        });
-      } catch (error) {
-        if (debugMode) console.error('[LD Extension] Storage error:', error);
-
-        // If quota exceeded, try to clear old data
-        if (error.message && error.message.includes('QUOTA_EXCEEDED')) {
-          if (debugMode) console.warn('[LD Extension] Storage quota exceeded, clearing old data');
-          try {
-            // Keep only the most recent 100 flags
-            const limitedFlags = flags.slice(0, 100);
-            await chrome.storage.local.set({
-              ldFlags: limitedFlags,
-              lastUpdated: timestamp,
-              flagTimestamps: flagTimestamps
-            });
-          } catch (retryError) {
-            // Even this failed, give up
-            if (debugMode) console.error('[LD Extension] Failed to store even limited flags:', retryError);
-          }
-        }
-      }
-    } else {
-      if (debugMode) console.warn('[LD Extension] No flags extracted from data structure');
-    }
-  } catch (error) {
-    if (debugMode) console.error('[LD Extension] Error processing LaunchDarkly data:', error);
-  }
-}
-
-// Inject content script into all tabs on extension load and handle installation
 chrome.runtime.onInstalled.addListener(async (details) => {
   if (details.reason === 'install') {
-    // Fresh install - set default v2 schema
-    await chrome.storage.sync.set({
-      config: {
-        trackedDomains: [],
-        version: 2
-      }
-    });
+    await chrome.storage.sync.set({ config: { trackedDomains: [], version: 2 } });
   } else if (details.reason === 'update') {
-    // Extension updated - preserve existing configuration
-    const debugMode = await isDebugEnabled();
-    if (debugMode) console.log(`[LD Extension] Updated from ${details.previousVersion} to ${chrome.runtime.getManifest().version}`);
-
-    // Invalidate config cache to ensure fresh data is loaded
-    invalidateCache();
+    // Keys written by older versions that are no longer used.
+    await chrome.storage.local.remove(['ldProjectKey', 'ldEnvironmentKey']);
   }
-
-  // Inject content script into all existing tabs
-  chrome.tabs.query({}, (tabs) => {
-    tabs.forEach(tab => {
-      if (tab.url && !tab.url.startsWith('chrome://') && !tab.url.startsWith('chrome-extension://')) {
-        chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          files: ['content.js']
-        }).catch(() => {
-          // Ignore errors for restricted pages
-        });
-      }
-    });
-  });
+  syncContentScripts();
 });
 
-// Inject content script when navigating to new pages
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.status === 'complete' && tab.url && !tab.url.startsWith('chrome://') && !tab.url.startsWith('chrome-extension://')) {
-    chrome.scripting.executeScript({
-      target: { tabId: tabId },
-      files: ['content.js']
-    }).catch(() => {
-      // Ignore errors for restricted pages
-    });
+chrome.runtime.onStartup.addListener(syncContentScripts);
+
+// Track the domain here too, in case the popup closed while Chrome's
+// permission prompt was open.
+chrome.permissions.onAdded.addListener(({ origins = [] }) => {
+  const hosts = origins.map(hostnameFromOrigin).filter(Boolean);
+  if (hosts.length === 0) return syncContentScripts();
+  updateTrackedDomains((domains) => [...new Set([...domains, ...hosts])]).then(syncContentScripts);
+});
+
+chrome.permissions.onRemoved.addListener(({ origins = [] }) => {
+  const hosts = origins.map(hostnameFromOrigin).filter(Boolean);
+  if (hosts.length === 0) return syncContentScripts();
+  updateTrackedDomains((domains) => domains.filter((d) => !hosts.includes(d))).then(syncContentScripts);
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes[DEBUG_KEY]) {
+    debugEnabled = changes[DEBUG_KEY].newValue === true;
+  }
+  if (area === 'sync' && changes.config) {
+    trackedDomainsCache = null;
+    syncContentScripts();
   }
 });

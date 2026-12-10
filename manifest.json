@@ -3,32 +3,18 @@
   "name": "LaunchDarkly Inspector",
   "version": "1.0.7",
   "description": "Capture and search LaunchDarkly feature flags from network requests on your configured domains",
+  "minimum_chrome_version": "102",
   "permissions": [
     "storage",
-    "webRequest",
     "scripting",
-    "tabs"
+    "activeTab"
   ],
-  "host_permissions": [
+  "optional_host_permissions": [
     "*://*/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
-  "content_scripts": [
-    {
-      "matches": ["*://*/*"],
-      "js": ["content.js"],
-      "run_at": "document_start",
-      "all_frames": false
-    }
-  ],
-  "web_accessible_resources": [
-    {
-      "resources": ["injected.js"],
-      "matches": ["*://*/*"]
-    }
-  ],
   "action": {
     "default_popup": "popup.html",
     "default_icon": {

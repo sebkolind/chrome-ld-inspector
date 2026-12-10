@@ -47,8 +47,10 @@ async function checkAndShowTrackingBanner() {
     const config = await chrome.storage.sync.get(['config', 'launchDarkly']);
     const trackedDomains = config.config?.trackedDomains || [];
 
-    // Check if domain is already tracked
-    if (trackedDomains.includes(hostname)) {
+    // A domain only counts as tracked once Chrome has granted site access
+    const hasPermission = await chrome.permissions.contains({ origins: [originPattern(hostname)] });
+
+    if (trackedDomains.includes(hostname) && hasPermission) {
       // Domain is tracked, show search/stats
       document.querySelector('.input-wrapper').style.display = '';
       document.querySelector('.stats').style.display = '';
@@ -65,7 +67,7 @@ async function checkAndShowTrackingBanner() {
     document.getElementById('content').innerHTML = `
       <div class="tracking-prompt">
         <div class="tracking-prompt-text">
-          Current domain is not tracked. Would you like to start tracking? The page will reload after clicking "Allow".
+          Current domain is not tracked. Would you like to start tracking? Chrome will ask for access to this site, and the page will reload after clicking "Allow".
         </div>
         <div class="tracking-prompt-actions">
           <button id="allowDomainBtn" class="btn btn-sm btn-primary">Allow</button>
@@ -90,34 +92,32 @@ async function checkAndShowTrackingBanner() {
   }
 }
 
+function originPattern(hostname) {
+  return `*://${hostname}/*`;
+}
+
 // Handle "Allow" button click
 async function handleAllowDomain() {
-  if (!window.currentHostname) return;
+  const hostname = window.currentHostname;
+  if (!hostname) return;
 
   try {
-    const config = await chrome.storage.sync.get(['config', 'launchDarkly']);
-    const trackedDomains = config.config?.trackedDomains || [];
+    // Must be called directly from the click so Chrome treats it as a user gesture
+    const granted = await chrome.permissions.request({ origins: [originPattern(hostname)] });
+    if (!granted) {
+      showToast('Site access was not granted');
+      return;
+    }
 
-    // Add domain if not already present
-    if (!trackedDomains.includes(window.currentHostname)) {
-      trackedDomains.push(window.currentHostname);
+    const response = await chrome.runtime.sendMessage({ type: 'TRACK_DOMAIN', hostname });
+    if (!response?.ok) throw new Error('Background failed to track domain');
 
-      // Save config while preserving launchDarkly settings
-      await chrome.storage.sync.set({
-        config: {
-          trackedDomains: trackedDomains,
-          version: 2
-        },
-        launchDarkly: config.launchDarkly
-      });
+    showToast('Domain added - reloading page...');
 
-      showToast('Domain added - reloading page...');
-
-      // Reload the page to inject content script
-      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (tabs && tabs.length > 0) {
-        await chrome.tabs.reload(tabs[0].id);
-      }
+    // Reload so the capture scripts run from document_start
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tabs && tabs.length > 0) {
+      await chrome.tabs.reload(tabs[0].id);
     }
   } catch (error) {
     console.error('Error adding domain:', error);
@@ -162,20 +162,9 @@ async function populateTrackedDomainsList() {
 // Remove a tracked domain
 async function removeDomain(domain) {
   try {
-    const config = await chrome.storage.sync.get(['config', 'launchDarkly']);
-    const trackedDomains = config.config?.trackedDomains || [];
-
-    // Remove domain from array
-    const updatedDomains = trackedDomains.filter(d => d !== domain);
-
-    // Save config while preserving launchDarkly settings
-    await chrome.storage.sync.set({
-      config: {
-        trackedDomains: updatedDomains,
-        version: 2
-      },
-      launchDarkly: config.launchDarkly
-    });
+    await chrome.permissions.remove({ origins: [originPattern(domain)] }).catch(() => false);
+    const response = await chrome.runtime.sendMessage({ type: 'UNTRACK_DOMAIN', hostname: domain });
+    if (!response?.ok) throw new Error('Background failed to untrack domain');
 
     showToast('Domain removed');
 
@@ -221,13 +210,6 @@ async function saveProjectKey() {
     console.error('Error saving project key:', error);
     showToast('Failed to save project key');
   }
-}
-
-// Helper function to escape HTML
-function escapeHtml(text) {
-  const div = document.createElement('div');
-  div.textContent = text;
-  return div.innerHTML;
 }
 
 // Set default theme to dark on first load to prevent flash
@@ -313,12 +295,10 @@ async function toggleDebugMode() {
 
 // Load flags
 async function loadFlags() {
-  const result = await chrome.storage.local.get(['ldFlags', 'lastUpdated', 'ldProjectKey', 'ldEnvironmentKey']);
+  const result = await chrome.storage.local.get(['ldFlags', 'lastUpdated']);
 
   if (result.ldFlags && result.ldFlags.length > 0) {
     allFlags = result.ldFlags;
-    window.ldProjectKey = result.ldProjectKey;
-    window.ldEnvironmentKey = result.ldEnvironmentKey;
 
     renderFlags(allFlags);
     updateStats(allFlags);
@@ -411,7 +391,7 @@ function createFlagCard(flag) {
   // Only generate URL and show Open button if we have a configured project key
   let openButtonHtml = '';
   if (projectKey) {
-    const ldUrl = `${dashboardUrl}/projects/${projectKey}/flags/${encodeURIComponent(flag.key)}`;
+    const ldUrl = `${dashboardUrl}/projects/${encodeURIComponent(projectKey)}/flags/${encodeURIComponent(flag.key)}`;
     openButtonHtml = `
       <button class="btn btn-sm btn-outline btn-open" data-url="${escapeHtmlAttribute(ldUrl)}">
         Open
@@ -579,8 +559,9 @@ function setupEventListeners() {
 
   // Note: Tracking prompt buttons are attached dynamically in checkAndShowTrackingBanner()
 
-  chrome.runtime.onMessage.addListener((message) => {
-    if (message.type === 'FLAGS_UPDATED') {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    // Don't replace the tracking prompt with flags from another tab
+    if (area === 'local' && changes.ldFlags && !document.getElementById('allowDomainBtn')) {
       loadFlags();
     }
   });
