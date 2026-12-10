@@ -11,7 +11,7 @@ A Chrome extension that captures and displays LaunchDarkly feature flags from co
 
 ## Installation
 
-1. Download the latest version from the [Tags page](https://github.com/sebkolind/chrome-ld-inspector/tags)
+1. Download `chrome-ld-inspector-<version>.zip` from the [latest release](https://github.com/sebkolind/chrome-ld-inspector/releases/latest)
 2. Extract the zip file
 3. Navigate to `chrome://extensions/`
 4. Enable "Developer mode" (toggle in top right)
